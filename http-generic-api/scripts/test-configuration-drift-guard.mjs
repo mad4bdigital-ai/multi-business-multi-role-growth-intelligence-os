@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { mkdtemp, readFile, rm, writeFile, mkdir } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -152,6 +153,43 @@ try {
   assert.ok(expiredResult.findings.some((item) => item.code === "INVALID_OR_EXPIRED_SUPPRESSION"));
   assert.equal(JSON.stringify(expiredResult).includes("secret-raw-value"), false);
 
+  policy.suppressions = [];
+  const hashFile = async (file) => createHash("sha256").update(await readFile(join(root, file))).digest("hex");
+  const refs = await Promise.all([
+    ["contract", ".changes/e2e/configuration-drift-guard-20260815.json"],
+    ["resolver", "http-generic-api/scripts/maintenance-tools/configuration-candidate-discovery.mjs"],
+    ["regression", "http-generic-api/scripts/test-configuration-drift-guard.mjs"],
+  ].map(async ([role, path]) => ({ role, path, sha256: await hashFile(path) })));
+  const review = { fingerprint: retryFingerprint, candidate_class: "runtime_setting", source_sha256: await hashFile("http-generic-api/runtime/example.js"), owner: "test-review-owner", reason: "Synthetic source-bound operational review.", references: refs, contains_secret_value: false, grants_runtime_mutation: false, grants_production_activation: false };
+  const evaluateReview = async (entries, name) => {
+    policy.operational_binding_reviews = entries;
+    await writeFile(join(root, policyPath), `${JSON.stringify(policy, null, 2)}\n`);
+    return runConfigurationDriftGuard({ repositoryRoot: root, policyPath, baselineExtensionPath, outputDir: `.artifacts/review-${name}` });
+  };
+  const reviewed = await evaluateReview([review], "valid");
+  assert.equal(reviewed.ok, true);
+  assert.equal(reviewed.operational_binding_review_count, 1);
+  for (const [name, entries] of [
+    ["source-drift", [{ ...review, source_sha256: "0".repeat(64) }]],
+    ["contract-drift", [{ ...review, references: [{ ...refs[0], sha256: "0".repeat(64) }, ...refs.slice(1)] }]],
+    ["wrong-class", [{ ...review, candidate_class: "secret_candidate" }]],
+    ["unsafe", [{ ...review, grants_runtime_mutation: true }]],
+    ["duplicate", [review, review]],
+    ["missing-role", [{ ...review, references: refs.slice(1) }]],
+    ["traversal", [{ ...review, references: [{ ...refs[0], path: "../outside.json" }, ...refs.slice(1)] }]],
+    ["absent-candidate", [{ ...review, fingerprint: "missing|symbol|environment_reference|missing" }]],
+  ]) {
+    const denied = await evaluateReview(entries, name);
+    assert.equal(denied.ok, false, name);
+    assert.ok(denied.findings.some((item) => item.code === "OPERATIONAL_REVIEW_INVALID"), name);
+  }
+  policy.suppressions = [{ fingerprint: retryFingerprint, owner: "test-owner", reason: "test overlap", expires_at: "2099-01-01T00:00:00.000Z" }];
+  const overlap = await evaluateReview([review], "overlap");
+  assert.equal(overlap.ok, false);
+  assert.ok(overlap.findings.some((item) => item.code === "OPERATIONAL_REVIEW_INVALID"));
+  policy.suppressions = [];
+  delete policy.operational_binding_reviews;
+
   const scopedE2e = JSON.parse(await readFile(join(root, ".changes/e2e/configuration-drift-guard-20260815.json"), "utf8"));
   scopedE2e.scope.include = scopedE2e.scope.include.filter((path) => path !== baselineExtensionPath);
   await writeFile(join(root, ".changes/e2e/configuration-drift-guard-20260815.json"), JSON.stringify(scopedE2e));
@@ -162,7 +200,7 @@ try {
   assert.equal(finalResult.ok, false);
   assert.ok(finalResult.findings.some((item) => item.code === "E2E_SCOPE_DRIFT" && item.path === baselineExtensionPath));
 
-  console.log(JSON.stringify({ ok: true, contract: "mad4b.configuration-drift-guard-regression.v1", cases: 7, repository_mutation_executed: false, database_mutation_executed: false, secrets_included: false }));
+  console.log(JSON.stringify({ ok: true, contract: "mad4b.configuration-drift-guard-regression.v1", cases: 17, repository_mutation_executed: false, database_mutation_executed: false, secrets_included: false }));
 } finally {
   await rm(root, { recursive: true, force: true });
 }

@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, readFile, realpath, writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { discoverConfigurationCandidates } from "./configuration-candidate-discovery.mjs";
 
@@ -86,6 +86,45 @@ function validateBaselineExtension(extension) {
   return { findings, fingerprints };
 }
 
+// Operational bindings stay separate from CI-only extensions and from execution authority.
+async function validateOperationalReviews(reviews, candidates, occupied) {
+  const findings = [];
+  const accepted = [];
+  const seen = new Set();
+  const digest = /^[0-9a-f]{64}$/u;
+  if (reviews === undefined) return { findings, fingerprints: accepted };
+  if (!Array.isArray(reviews)) return { findings: [finding("OPERATIONAL_REVIEW_INVALID", "high", "Operational binding reviews must be an array.")], fingerprints: accepted };
+  for (const entry of reviews) {
+    const key = entry?.fingerprint;
+    const matches = candidates.filter((candidate) => fingerprint(candidate) === key);
+    const roles = new Set();
+    const paths = new Set();
+    let valid = typeof key === "string" && key.length > 0 && !seen.has(key) && !occupied.has(key)
+      && typeof entry.owner === "string" && entry.owner.trim().length > 0
+      && typeof entry.reason === "string" && entry.reason.trim().length > 0
+      && ["runtime_setting", "policy_candidate"].includes(entry.candidate_class)
+      && digest.test(entry.source_sha256 || "") && matches.length > 0
+      && matches.every((candidate) => candidate.candidate_class === entry.candidate_class && candidate.source_hash === entry.source_sha256 && candidate.secrets_included === false)
+      && entry.contains_secret_value === false && entry.grants_runtime_mutation === false && entry.grants_production_activation === false
+      && Array.isArray(entry.references);
+    if (valid) {
+      for (const ref of entry.references) {
+        const safePath = typeof ref?.path === "string" && /^[A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)*$/u.test(ref.path)
+          && !ref.path.split("/").some((part) => part === "." || part === "..") && !paths.has(ref.path);
+        if (!safePath || typeof ref.role !== "string" || roles.has(ref.role) || !digest.test(ref.sha256 || "")) { valid = false; break; }
+        try { if (await realpath(ref.path) !== resolve(ref.path) || createHash("sha256").update(await readFile(ref.path)).digest("hex") !== ref.sha256) { valid = false; break; } }
+        catch { valid = false; break; }
+        roles.add(ref.role); paths.add(ref.path);
+      }
+      valid = valid && ["contract", "resolver", "regression"].every((role) => roles.has(role));
+    }
+    if (!valid) findings.push(finding("OPERATIONAL_REVIEW_INVALID", "high", "Operational review requires a unique current candidate, exact source and contract/resolver/regression digests, owner, and no mutation authority.", { fingerprint: typeof key === "string" ? key : null }));
+    else accepted.push(key);
+    seen.add(key);
+  }
+  return { findings, fingerprints: accepted };
+}
+
 function checkAuthority(policy, repositoryPolicy) {
   const findings = [];
   if (repositoryPolicy?.contract !== "mad4b.repository-maintenance-tool-governance.v1") {
@@ -162,16 +201,17 @@ export async function runConfigurationDriftGuard({ repositoryRoot = process.cwd(
     const manifest = await loadJson(resolve(reportDir, "configuration-candidates-manifest.json"), null);
     const policyBaseline = new Set(policy?.baseline_fingerprints || []);
     const extensionBaseline = new Set(baselineExtensionValidation.fingerprints);
-    const baseline = new Set([...policyBaseline, ...extensionBaseline]);
-    const current = new Set((report.candidates || []).map(fingerprint));
     const allSuppressions = Array.isArray(policy?.suppressions) ? policy.suppressions : [];
+    const reviewed = await validateOperationalReviews(policy?.operational_binding_reviews, report.candidates || [], new Set([...policyBaseline, ...extensionBaseline, ...allSuppressions.map((item) => item?.fingerprint)]));
+    const baseline = new Set([...policyBaseline, ...extensionBaseline, ...reviewed.fingerprints]);
+    const current = new Set((report.candidates || []).map(fingerprint));
     const validSuppressions = allSuppressions.filter((item) => validSuppression(item));
     const suppressions = new Map(validSuppressions.map((item) => [item.fingerprint, item]));
     const newCandidates = [...current].filter((item) => !baseline.has(item)).sort();
     const suppressed = newCandidates.filter((item) => suppressions.has(item));
     const unsuppressed = newCandidates.filter((item) => !suppressions.has(item));
     const removed = [...baseline].filter((item) => !current.has(item)).sort();
-    const findings = [...baselineExtensionValidation.findings];
+    const findings = [...baselineExtensionValidation.findings, ...reviewed.findings];
     if (!policy || policy.contract !== CONTRACT) findings.push(finding("DRIFT_POLICY_INVALID", "critical", `Drift policy must use ${CONTRACT}.`));
     for (const extensionFingerprint of extensionBaseline) {
       if (policyBaseline.has(extensionFingerprint)) findings.push(finding("BASELINE_EXTENSION_REDUNDANT", "medium", "Baseline extension fingerprint already exists in the canonical baseline.", { fingerprint: extensionFingerprint }));
@@ -192,6 +232,7 @@ export async function runConfigurationDriftGuard({ repositoryRoot = process.cwd(
       current_candidate_count: current.size,
       baseline_candidate_count: baseline.size,
       baseline_extension_count: extensionBaseline.size,
+      operational_binding_review_count: reviewed.fingerprints.length,
       new_candidate_count: newCandidates.length,
       suppressed_candidate_count: suppressed.length,
       removed_candidate_count: removed.length,
