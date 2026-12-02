@@ -49,7 +49,8 @@
             "Merge exact canonical and extension fingerprints, then classify new, suppressed, and removed entries.",
             "Verify read-only authority registration and E2E scope coverage including the baseline extension authority.",
             "Reject invalid or expired suppressions, unsafe or conflicting extensions, and unsuppressed new candidates.",
-            "Verify report-only, no-migration, no-runtime-mutation, no-Production-activation, and no-secret invariants."
+            "Verify report-only, no-migration, no-runtime-mutation, no-Production-activation, and no-secret invariants.",
+            "Validate operational binding reviews separately from CI-only extensions using exact source, contract, resolver and regression file digests."
           ],
           "assertions": [
             "The baseline comparison is deterministic and does not select a first candidate on ambiguity.",
@@ -58,7 +59,8 @@
             "New candidates fail closed unless covered by the canonical baseline, a valid governed permanent extension, or a non-expired owner-scoped suppression.",
             "Expired suppressions fail closed and cannot silently become accepted baseline entries.",
             "The guard never writes repository files, database rows, protected refs, or Production state.",
-            "No raw secret value is included in drift evidence."
+            "No raw secret value is included in drift evidence.",
+            "A source-bound operational review grants no execution authority and fails closed on missing or changed references, class mismatch, duplicate or overlapping review, or unsafe flags."
           ],
           "tests": [
             {
